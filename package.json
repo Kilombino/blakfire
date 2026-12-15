@@ -1,0 +1,9 @@
+{
+  "name": "blakfire",
+  "version": "1.0.0",
+  "description": "Reference implementation of the Blakfire liquidity API: a market for inbound Lightning channels with hold-invoice escrow and on-chain channel verification.",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
