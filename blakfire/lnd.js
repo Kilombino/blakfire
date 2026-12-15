@@ -27,7 +27,12 @@ const https = require('node:https');
 const crypto = require('node:crypto');
 
 const b64 = (hex) => Buffer.from(hex, 'hex').toString('base64');
-const b64url = (hex) => Buffer.from(hex, 'hex').toString('base64url');
+// Hashes in URLs (query or path) are base64url WITH its padding, the "=" escaped: LND's gateway
+// refuses the unpadded form ("illegal base64 data at input byte 40" for a 32-byte hash).
+const b64url = (hex) => {
+  const s = Buffer.from(hex, 'hex').toString('base64url');
+  return s + '%3D'.repeat((4 - (s.length % 4)) % 4);
+};
 const hexOf = (b) => (b ? Buffer.from(b, 'base64').toString('hex') : '');
 const sha256hex = (hex) => crypto.createHash('sha256').update(Buffer.from(hex, 'hex')).digest('hex');
 

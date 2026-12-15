@@ -339,7 +339,11 @@ class Blakfire {
           const r = await this.stepOrder(o, now, tip);
           if (r.changed) changed = true;
           for (const k of r.alerts) alerts.push([o, k]);
-        } catch (e) { this.ctx.log(`blakfire order ${o.id}:`, e.message); }
+        } catch (e) {
+          this.ctx.log(`blakfire order ${o.id}:`, e.message);
+          // A paid order the node can't be asked about keeps the buyer's HTLC held: tell the operator.
+          if (['awaiting_payment', 'paid', 'channel_seen'].includes(o.state)) this.op.notify('lnd_error', `Blakfire: order ${o.id} (${o.state}): the node call fails: ${String(e.message).slice(0, 140)}`, o.id);
+        }
       }
       if (await this.trackChannels(now, alerts)) changed = true;
       if (await this.lateChannels(now, alerts)) changed = true;

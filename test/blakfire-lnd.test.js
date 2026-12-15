@@ -35,6 +35,8 @@ test('RealLnd: hold invoice, lookup, settle, cancel use the right REST calls', a
   const hash = sha256hex(preimage);
   const { srv, calls, url } = await fakeRest((req, b) => {
     if (req.url === '/v2/invoices/hodl') return [200, { payment_request: 'lnbc25u1xyz', add_index: '7' }];
+    // Like LND's gateway: the hash in the URL must be padded base64(url); unpadded is refused.
+    if (req.url.startsWith('/v2/invoices/lookup') && !/payment_hash=[A-Za-z0-9_-]{43}%3D$/.test(req.url)) return [400, { code: 3, message: 'parsing field "payment_hash": illegal base64 data at input byte 40' }];
     if (req.url.startsWith('/v2/invoices/lookup')) return [200, { state: 'ACCEPTED', amt_paid_sat: '2500', htlcs: [{ state: 'ACCEPTED', expiry_height: '1320' }, { state: 'CANCELED', expiry_height: '1100' }] }];
     if (req.url === '/v2/invoices/settle') return b.preimage === Buffer.from(preimage, 'hex').toString('base64') ? [200, {}] : [500, { message: 'bad preimage' }];
     if (req.url === '/v2/invoices/cancel') return [500, { code: 2, message: 'invoice already canceled' }];
@@ -46,7 +48,7 @@ test('RealLnd: hold invoice, lookup, settle, cancel use the right REST calls', a
     assert.deepEqual(calls[0].body, { hash: Buffer.from(hash, 'hex').toString('base64'), value: '2500', memo: 'Blakfire x', expiry: '900', cltv_expiry: '320' });
     assert.equal(calls[0].mac, MAC);
     assert.deepEqual(await l.lookupInvoice(hash), { state: 'ACCEPTED', htlcExpiry: 1320, amtPaidSat: 2500 });
-    assert.ok(calls[1].url.includes(Buffer.from(hash, 'hex').toString('base64url')));
+    assert.ok(calls[1].url.endsWith(`payment_hash=${Buffer.from(hash, 'hex').toString('base64url')}%3D`), calls[1].url);
     assert.equal(await l.settleInvoice(preimage), true);
     assert.equal(await l.cancelInvoice(hash), true, 'already cancelled counts as done');
   } finally { srv.close(); }
@@ -55,6 +57,7 @@ test('RealLnd: hold invoice, lookup, settle, cancel use the right REST calls', a
 test('RealLnd: payment stream, final status, fee in sats; track of an unknown payment is null', async () => {
   const { srv, calls, url } = await fakeRest((req) => {
     if (req.url === '/v2/router/send') return [200, [{ result: { status: 'IN_FLIGHT' } }, { result: { status: 'SUCCEEDED', fee_msat: '3200' } }], true];
+    if (req.url.startsWith('/v2/router/track/') && !/^\/v2\/router\/track\/[A-Za-z0-9_-]{43}%3D\?/.test(req.url)) return [400, { code: 3, message: 'illegal base64 data at input byte 40' }];
     if (req.url.startsWith('/v2/router/track/')) return [200, [{ error: { code: 5, message: "payment isn't initiated" } }], true];
     if (req.url.startsWith('/v1/payreq/')) return [200, { destination: '02' + 'c'.repeat(64), payment_hash: 'd'.repeat(64), num_satoshis: '2480', timestamp: '1800000000', expiry: '3600' }];
     if (req.url === '/v2/router/route/estimatefee') return [200, { routing_fee_msat: '1500', time_lock_delay: '80' }];
