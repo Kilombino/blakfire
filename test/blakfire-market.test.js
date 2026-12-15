@@ -1,5 +1,5 @@
 'use strict';
-// Blakfire market state machine and price math. Run: npm test
+// Blakfire market state machine and price math. Run: node --test test/unit/
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const M = require('../blakfire/market');
@@ -232,4 +232,26 @@ test('late channel after an expiry: no payout, the -25 is forgiven', () => {
   // A decline (−5) is the seller's choice: a later channel does not change it.
   const d = paid(); M.decline(d, S, d.paid_at + H);
   assert.throws(() => M.lateChannel(d, { capacity: 1e6 }, d.closed_at + H), /No missed channel/);
+});
+
+test('payout destination: Lightning Address or BOLT12 offer, never an invoice', () => {
+  const offer = 'lno1' + 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.repeat(3);
+  assert.equal(M.cleanPayout(offer), offer);
+  assert.equal(M.cleanPayout(offer.toUpperCase()), offer);
+  assert.equal(M.cleanPayout('lightning:' + offer), offer);
+  assert.equal(M.cleanPayout('Me@Example.com'), 'me@example.com');
+  for (const bad of ['lno1bio', 'lno1Qpzry9x8gf2tvdw0s3jn54khce6mua7l', 'lnbc10u1pxyz', 'lni1' + 'q'.repeat(40), 'nope']) assert.throws(() => M.cleanPayout(bad), M.MarketError, bad);
+  const o = M.createOrder({ id: 'x', ad: ad({ payout_address: offer }), buyer: B, size: 1e6, now: T0, inv: INV });
+  assert.deepEqual(o.payout.dest, { type: 'bolt12', offer });
+  assert.deepEqual(order({ payout_address: 'me@example.com' }).payout.dest, { type: 'lnaddress', address: 'me@example.com' });
+});
+
+test('the escrow node selling: settling is the payment, nothing to pay out', () => {
+  const o = paid({ payout_address: 'me@example.com' });
+  M.channelSeen(o, { txid: 'f'.repeat(64), vout: 0, capacity: 1e6, proof: 'graph' }, T0);
+  M.markSettled(o, T0 + H, { internal: true });
+  assert.equal(o.state, 'paid_out'); assert.deepEqual(o.payout.dest, { type: 'internal' });
+  assert.deepEqual(o.payout.done, { internal: true, amount: 2500, fee: 0, unused: 0, at: T0 + H });
+  assert.equal(o.payout.attempts.length, 0);
+  assert.throws(() => M.startAttempt(o, { hash: '11'.repeat(32), amount: 1, fee_limit: 0 }, T0), M.MarketError);
 });

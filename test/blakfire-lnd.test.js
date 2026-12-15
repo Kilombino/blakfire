@@ -1,6 +1,6 @@
 'use strict';
 // Blakfire's Lightning adapters. RealLnd is checked against a tiny local server that answers like
-// LND's REST API (never a real node); FakeLnd is the staging one. Run: npm test
+// LND's REST API (never a real node); FakeLnd is the staging one. Run: node --test test/unit/
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -110,4 +110,40 @@ test('Lightning Address: private targets refused; staging resolver only knows si
   const b = await r('me@sim.invalid', 2480);
   assert.equal((await new FakeLnd({}).decodePayReq(b)).amount, 2480);
   await assert.rejects(r('me@example.com', 1), /unreachable/);
+});
+
+test('RealLnd BOLT12: decode, fetch an invoice, pay it (fee limit never 0)', async () => {
+  const hash = 'ab'.repeat(32);
+  const { srv, calls, url } = await fakeRest((req, b) => {
+    if (req.url === '/v2/offers/decode') return [200, { type: 'offer', for_this_chain: true, valid: true, ours: false, offer: { amount_msat: '0', absolute_expiry: '0' } }];
+    if (req.url === '/v2/offers/fetchinvoice') return [200, { bolt12: 'lni1qqqq', invoice: { payment_hash: Buffer.from(hash, 'hex').toString('base64'), amount_msat: b.amount_msat, created_at: '1800000000', relative_expiry: 7200 }, offer_id: 'AA==' }];
+    if (req.url === '/v2/offers/pay') return [200, { bolt12: b.invoice, payment_hash: Buffer.from(hash, 'hex').toString('base64'), amount_msat: '2470000', fee_msat: '1500' }];
+    return [404, {}];
+  });
+  try {
+    const l = new RealLnd({ rest: url, macaroonHex: MAC });
+    assert.deepEqual(await l.decodeBolt12('lno1xyz'), { type: 'offer', forThisChain: true, valid: true, error: null, ours: false, amountMsat: 0, absoluteExpiry: 0 });
+    const inv = await l.fetchInvoice({ offer: 'lno1xyz', amountMsat: 2470000, payerNote: 'Blakfire order x' });
+    assert.deepEqual(inv, { bolt12: 'lni1qqqq', hash, amountMsat: 2470000, expiresAt: 1800007200000 });
+    assert.deepEqual(calls[1].body, { offer: 'lno1xyz', amount_msat: '2470000', payer_note: 'Blakfire order x', timeout_seconds: 30 });
+    assert.deepEqual(await l.payOffer({ invoice: 'lni1qqqq', feeLimitMsat: 0 }), { status: 'SUCCEEDED', hash, feeSat: 2 });
+    assert.equal(calls[2].body.fee_limit_msat, '1', '0 would mean the default limit');
+    assert.equal(calls[2].body.invoice, 'lni1qqqq'); assert.equal(calls[2].body.offer, undefined, 'never pays the offer directly (that would fetch a second invoice)');
+  } finally { srv.close(); }
+});
+
+test('FakeLnd BOLT12: offers decode, invoices for the amount asked, fee budget respected', async () => {
+  const l = new FakeLnd({});
+  const offer = FakeLnd.makeOffer({ dest: '02' + 'c'.repeat(64) });
+  assert.match(offer, /^lno1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/);
+  assert.equal((await l.decodeBolt12(offer)).valid, true);
+  const other = await l.decodeBolt12(FakeLnd.makeOffer({ dest: '02' + 'c'.repeat(64), chain: 'other' }));
+  assert.equal(other.forThisChain, false); assert.equal(other.valid, false);
+  const inv = await l.fetchInvoice({ offer, amountMsat: 2_470_000 });
+  assert.equal(inv.amountMsat, 2_470_000); assert.ok(inv.bolt12.startsWith('lni1'));
+  await assert.rejects(l.payOffer({ invoice: inv.bolt12, feeLimitMsat: 1000 }), /payment failed/);
+  assert.equal((await l.trackPayment(inv.hash)).status, 'FAILED');
+  const inv2 = await l.fetchInvoice({ offer, amountMsat: 2_470_000 });
+  assert.deepEqual(await l.payOffer({ invoice: inv2.bolt12, feeLimitMsat: 30_000 }), { status: 'SUCCEEDED', hash: inv2.hash, feeSat: 4 });
+  assert.equal((await l.trackPayment(inv2.hash)).status, 'SUCCEEDED');
 });

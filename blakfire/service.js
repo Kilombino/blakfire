@@ -62,6 +62,10 @@ class Blakfire {
     this.op = opts.operator || { notify: () => Promise.resolve(false) };
     const L = ctx.Limiter; const K = opts.rateMult || 1; const H = 3600 * 1000;
     this.limits = { adWrite: new L(30 * K, H), order: new L(10 * K, H), writeIp: new L(120 * K, H), login: new L(10 * K, 10 * 60 * 1000), readIp: new L(600 * K, 10 * 60 * 1000) };
+    // Our own node's key: a seller with it is the escrow node itself (no payout). From env, else
+    // learnt once from an invoice of ours and kept in the state.
+    if (/^0[23][0-9a-f]{64}$/.test(opts.escrowPubkey || '')) this.s.escrow_pubkey = opts.escrowPubkey;
+    this.escrowReady = this.learnEscrow().catch((e) => ctx.log('blakfire escrow key:', e.message));
     if (!opts.noLoop) {
       this.timer = setInterval(() => this.loop().catch((e) => ctx.log('blakfire loop failed:', e.stack || e.message)), opts.loopMs || LOOP_MS);
       this.timer.unref();
@@ -88,6 +92,25 @@ class Blakfire {
     return p;
   }
   newId(map) { let id; do { id = crypto.randomBytes(6).toString('hex'); } while (map[id]); return id; }
+
+  // The escrow node's key, read from the destination of a hold invoice it makes (the node macaroon
+  // has no GetInfo). Done once: a 1-sat invoice with a random hash, cancelled right away.
+  async learnEscrow() {
+    if (this.s.escrow_pubkey || !this.lnd) return this.s.escrow_pubkey || null;
+    const any = Object.values(this.s.orders).find((o) => o.inv?.bolt11);
+    let bolt11 = any?.inv.bolt11;
+    if (!bolt11) {
+      const hash = sha256hex(crypto.randomBytes(32));
+      bolt11 = (await this.lnd.addHoldInvoice({ hash, valueSat: 1, memo: 'Blakfire: node key check', expirySec: 60, cltv: M.INVOICE_CLTV })).bolt11;
+      await this.lnd.cancelInvoice(hash).catch(() => {});
+    }
+    const d = await this.lnd.decodePayReq(bolt11);
+    if (!PK_RE.test(d.dest || '')) throw new Error('no destination in our invoice');
+    this.s.escrow_pubkey = d.dest; this.save();
+    this.ctx.log('blakfire escrow node', d.dest);
+    return d.dest;
+  }
+  isEscrow(pk) { return !!this.s.escrow_pubkey && pk === this.s.escrow_pubkey; }
 
   // ---------- for Lightning2Lightning ----------
   asRings() { return Object.values(this.s.orders).map(M.asRing); }
@@ -153,7 +176,7 @@ class Blakfire {
       created_at: ad.created_at, updated_at: ad.updated_at,
       ...(ad.note ? { note: ad.note } : {}),
       stats: this.adStats(ad),
-      ...(own ? { payout_address: ad.payout_address || null } : {}),
+      ...(own ? { payout_address: ad.payout_address || null, payout_internal: this.isEscrow(ad.seller) } : {}),
     };
   }
   roleOf(o, pk) { return pk === o.buyer ? 'buyer' : pk === o.seller ? 'seller' : null; }
@@ -173,7 +196,7 @@ class Blakfire {
         proof: c.proof, closed_at: c.closed_at || null, close_type: c.close_type || null, early: !!c.early, penalty: c.penalty?.status || null,
       } : null,
       channel_status: a.status,
-      payout: o.payout.done ? { amount: o.payout.done.amount, fee: o.payout.done.fee, unused: o.payout.done.unused, at: o.payout.done.at } : null,
+      payout: o.payout.done ? { amount: o.payout.done.amount, fee: o.payout.done.fee, unused: o.payout.done.unused, at: o.payout.done.at, ...(o.payout.done.internal ? { internal: true } : {}) } : null,
       events: o.events.map((e) => ({ t: e.t, kind: e.kind, ...(e.proof ? { proof: e.proof } : {}), ...(e.amount != null ? { amount: e.amount, fee: e.fee } : {}), ...(e.reason ? { reason: e.reason } : {}) })),
       nodes: { [o.seller]: this.nodeInfo(o.seller), [o.buyer]: this.nodeInfo(o.buyer) },
     };
@@ -189,7 +212,8 @@ class Blakfire {
       const buyer = v.nodes[o.buyer];
       v.open_to = buyer.address ? `${o.buyer}@${buyer.address}` : o.buyer;
       v.funding = o.funding ? { outpoint: `${o.funding.txid}:${o.funding.vout}`, check: o.funding.check || null } : null;
-      v.payout_dest = o.payout.dest ? (o.payout.dest.type === 'lnaddress' ? { type: 'lnaddress', address: o.payout.dest.address } : { type: 'bolt11', amount: o.payout.dest.amount }) : null;
+      const pd = o.payout.dest;
+      v.payout_dest = !pd ? null : pd.type === 'internal' ? { type: 'internal' } : pd.type === 'lnaddress' ? { type: 'lnaddress', address: pd.address } : pd.type === 'bolt12' ? { type: 'bolt12', offer: pd.offer } : { type: 'bolt11', amount: pd.amount };
       v.payout_invoice_range = M.invoiceRange(o);
       v.payout_attempts = o.payout.attempts.map((x) => ({ amount: x.amount, fee_limit: x.fee_limit, status: x.status, fee: x.fee ?? null, reason: x.reason || null, at: x.at }));
     }
@@ -199,12 +223,13 @@ class Blakfire {
   // Machine-readable description of the API and the order flow (GET /v1).
   describe() {
     return {
-      ok: true, name: 'Blakfire', api_version: API_VERSION, network: 'bitcoin-blake2b', unit: 'sat',
+      ok: true, name: 'Blakfire', api_version: API_VERSION, network: 'bitcoin-blake2b', unit: 'sat', escrow_node: this.s.escrow_pubkey || null,
       spec: 'docs/blakfire-api.md',
       commission: 0,
       orders_enabled: this.ordersEnabled(),
       price: 'price = max(1, ceil(size * price_ppm / 1000000)) sats',
       payout: 'seller receives price minus the actual routing fee; routing fee <= fee_cap = min(price, max(10, ceil(price / 100)))',
+      payout_destinations: ['lnaddress (name@domain)', 'bolt12 (lno1… offer, without amount)', 'bolt11 (invoice given per order, amount within payout_invoice_range)'],
       limits: { ...M.LIMITS, max_order_price: this.o.maxOrderSat || null, max_payout_per_day: this.o.maxPayoutDaySat || null, max_ads_per_seller: MAX_ADS_PER_SELLER, max_open_orders_per_buyer: this.caps.maxOpenPerBuyer, max_open_orders_total: this.caps.maxHeld, max_waiting_per_seller: this.caps.maxOpenPerSeller },
       defaults: M.DEFAULTS,
       timing: { pay_window_ms: this.caps.payWindowMs, grace_ms: M.GRACE_MS, late_window_ms: M.LATE_WINDOW_MS, invoice_cltv_blocks: M.INVOICE_CLTV, cltv_safety_blocks: M.CLTV_SAFETY_BLOCKS },
@@ -243,6 +268,7 @@ class Blakfire {
       declined_buyer: es ? `Blakfire: ${v.alias} rechazó el pedido ${v.id}. El pago vuelve a ti.\n${v.url}` : `Blakfire: ${v.alias} declined order ${v.id}. Your payment returns to you.\n${v.url}`,
       cancelled_buyer: es ? `Blakfire: pedido ${v.id} cancelado sin culpa de nadie. El pago vuelve a ti.\n${v.url}` : `Blakfire: order ${v.id} cancelled, nobody's fault. Your payment returns to you.\n${v.url}`,
       cancelled_seller: es ? `Blakfire: pedido ${v.id} cancelado sin culpa de nadie. No abras el canal.\n${v.url}` : `Blakfire: order ${v.id} cancelled, nobody's fault. Do not open the channel.\n${v.url}`,
+      paid_internal: es ? `Blakfire: pedido ${v.id} cobrado en tu propio nodo (${f(v.price)}): la factura liquidada ya te pagó.\n${v.url}` : `Blakfire: order ${v.id} collected on your own node (${f(v.price)}): settling the invoice already paid you.\n${v.url}`,
       late_seller: es ? `Blakfire: tu canal del pedido ${v.id} llegó tarde. No hay pago (el comprador ya lo recuperó), pero se te perdona el −25.\n${v.url}` : `Blakfire: your channel for order ${v.id} came late. No payout (the buyer was refunded), but the −25 is forgiven.\n${v.url}`,
       ad_paused: es ? `Blakfire: tu anuncio ${v.id} está en pausa: tu nodo no responde. Vuelve solo cuando responda.\n${v.url}` : `Blakfire: your ad ${v.id} is paused: your node does not answer. It comes back on its own when it does.\n${v.url}`,
       penalty_ask: es ? `Blakfire: el canal del pedido ${v.id} se cerró a la fuerza antes del compromiso. Puedes restar reputación a ${v.alias} o perdonarle en Nodex.\n${v.url}` : `Blakfire: the channel of order ${v.id} was force-closed before the commitment. You can apply a reputation penalty to ${v.alias} or forgive it on Nodex.\n${v.url}`,
@@ -261,7 +287,7 @@ class Blakfire {
     const opLine = `${o.id}: ${o.size} sats channel ${this.aliasOf(o.seller)} -> ${this.aliasOf(o.buyer)}, ${o.price} sats`;
     const opText = {
       paid: `Blakfire: order ${opLine} PAID and held. Deadline ${this.fmtDate(o.open_deadline)}.`,
-      paid_out: () => `Blakfire: order ${opLine} settled and paid out: ${o.payout.done.amount} sats to the seller, routing fee ${o.payout.done.fee}, leftover kept ${o.payout.done.unused}.`,
+      paid_out: () => (o.payout.done.internal ? `Blakfire: pedido ${opLine} cobrado (tu propio nodo): ${o.price} sats, sin pago ni comisión de ruta.` : `Blakfire: order ${opLine} settled and paid out: ${o.payout.done.amount} sats to the seller, routing fee ${o.payout.done.fee}, leftover kept ${o.payout.done.unused}.`),
       expired: `Blakfire: order ${opLine} EXPIRED (no channel); refunded, seller −25.`,
       declined: `Blakfire: order ${opLine} declined by the seller; refunded, seller −5.`,
       cancelled: `Blakfire: order ${opLine} cancelled (no fault); refunded.`,
@@ -278,6 +304,8 @@ class Blakfire {
       await this.notify(o.buyer, 'channel_buyer', { ...base, alias: this.aliasOf(o.seller) });
     } else if (kind === 'need_invoice') {
       await this.notify(o.seller, 'need_invoice', { ...base, ...M.invoiceRange(o) });
+    } else if (kind === 'paid_out' && o.payout.done?.internal) {
+      await this.notify(o.seller, 'paid_internal', base);
     } else if (kind === 'paid_out') {
       await this.notify(o.seller, 'paid_out', { ...base, amount: o.payout.done.amount, fee: o.payout.done.fee });
     } else if (kind === 'payout_failed') {
@@ -352,7 +380,7 @@ class Blakfire {
     if (o.decision === 'settle' && o.state === 'channel_seen') {
       await this.lnd.settleInvoice(o.inv.preimage);
       const inv = await this.lnd.lookupInvoice(o.inv.hash);
-      if (inv?.state === 'SETTLED') { M.markSettled(o, now); mark(o.state === 'awaiting_invoice' ? 'need_invoice' : null); }
+      if (inv?.state === 'SETTLED') { M.markSettled(o, now, { internal: this.isEscrow(o.seller) }); mark(o.state === 'awaiting_invoice' ? 'need_invoice' : o.state === 'paid_out' ? 'paid_out' : null); }
     }
     if (o.decision === 'cancel' && !o.refunded) {
       const inv = await this.lnd.lookupInvoice(o.inv.hash);
@@ -474,12 +502,26 @@ class Blakfire {
       });
       return;
     }
+    // Orders of the escrow node's own ads settled before it was recognised: nothing to pay.
+    if (this.isEscrow(o.seller) && !o.payout.done && !o.payout.attempts.some((x) => x.status === 'succeeded')) {
+      await this.withLock(() => {
+        const t = this.now();
+        o.payout.dest = { type: 'internal' };
+        o.payout.done = { internal: true, amount: o.price, fee: 0, unused: 0, at: t };
+        o.state = 'paid_out'; o.closed_at = t;
+        o.events.push({ t, kind: 'paid_out', amount: o.price, fee: 0, internal: true });
+        this.save();
+      });
+      alerts.push([o, 'paid_out']);
+      return;
+    }
     if (o.state !== 'paying' || o.payout.done) return;
     const now = this.now();
     if (o.next_try_at && now < o.next_try_at) return;
     const fails = o.payout.failures_since_dest || 0;
     // What to pay: an invoice and a routing fee limit with amount + limit <= price.
     let bolt11; let amount; let feeLimit; let via;
+    if (o.payout.dest.type === 'bolt12') return this.payOffer(o, alerts, now, fails);
     if (o.payout.dest.type === 'bolt11') {
       bolt11 = o.payout.dest.bolt11; amount = o.payout.dest.amount; feeLimit = o.price - amount; via = 'bolt11';
     } else {
@@ -535,6 +577,76 @@ class Blakfire {
       this.save();
     });
     this.ctx.auditLog({ action: 'blakfire-payout-end', order: o.id, status: res.status, fee: res.feeSat });
+  }
+
+  // A BOLT12 payout offer must decode on our node as a valid offer for our chain, not ours, and
+  // without an amount, or with one no larger than the smallest payout the ad can make.
+  async checkPayoutOffer(adIn) {
+    const { ApiError } = this.ctx;
+    let p;
+    try { p = M.validateAd(adIn); } catch (e) { throw this.apiErr(e); }
+    if (!p.payout_address?.startsWith('lno1')) return;
+    const bad = (why) => new ApiError(400, 'bad_ad', `payout_address: ${why}`, { field: 'payout_address', reason: why });
+    if (!this.lnd?.decodeBolt12) throw bad('BOLT12 offers are not available right now');
+    let d;
+    try { d = await this.lnd.decodeBolt12(p.payout_address); } catch (e) { throw bad('the offer does not decode'); }
+    if (d.type !== 'offer') throw bad('not an offer');
+    if (!d.forThisChain) throw bad('the offer is for another network');
+    if (!d.valid) throw bad(`the offer is not valid (${String(d.error || 'expired?').slice(0, 80)})`);
+    if (d.ours) throw bad('that offer belongs to the escrow node');
+    const minPayout = M.priceFor(p.min_size, p.price_ppm) - M.feeCap(M.priceFor(p.min_size, p.price_ppm));
+    if (d.amountMsat && d.amountMsat > minPayout * 1000) throw bad(`the offer asks for a fixed ${Math.ceil(d.amountMsat / 1000)} sats, more than the smallest payout of this ad (${minPayout} sats); use an offer without an amount`);
+  }
+
+  // BOLT12 payout: fetch an invoice from the seller's offer, record it (with its payment hash)
+  // BEFORE paying, then pay that invoice. A restart finds the attempt in flight and tracks the
+  // hash first, as for the other payouts. First try with a small routing fee budget, then the cap.
+  async payOffer(o, alerts, now, fails) {
+    const feeLimit = fails === 0 ? Math.min(o.fee_cap, Math.max(2, Math.ceil(o.price / 1000) + 1)) : o.fee_cap;
+    const amount = o.price - feeLimit;
+    const failNow = (reason, hash) => this.withLock(() => {
+      const h = hash || `bolt12-${now}`;
+      o.payout.attempts.push({ hash: h, amount, fee_limit: feeLimit, via: 'bolt12', status: 'in_flight', at: now });
+      const r = M.finishAttempt(o, h, { status: 'failed', reason }, now);
+      if (r?.kind === 'retry') o.next_try_at = now + 2 * 60 * 1000 * (o.payout.failures_since_dest || 1);
+      if (r && r.kind !== 'retry') alerts.push([o, r.kind]);
+      this.save();
+    });
+    if (amount < 1) { await this.withLock(() => { o.state = 'payout_failed'; o.payout.too_small = true; this.save(); }); alerts.push([o, 'payout_failed']); return; }
+    if (this.o.maxPayoutDaySat && this.payoutsLastDay(now) + amount + feeLimit > this.o.maxPayoutDaySat) {
+      if (!o.payout.capped) { o.payout.capped = now; this.op.notify('cap', `Blakfire: daily payout limit (${this.o.maxPayoutDaySat} sats) reached; order ${o.id} waits.`, 'payday'); }
+      return;
+    }
+    let inv;
+    try { inv = await this.lnd.fetchInvoice({ offer: o.payout.dest.offer, amountMsat: amount * 1000, payerNote: `Blakfire order ${o.id}`, timeoutSec: 30 }); } catch (e) {
+      await failNow(`bolt12 fetch: ${String(e.message).slice(0, 80)}`); return;
+    }
+    if (inv.amountMsat !== amount * 1000 || !/^[0-9a-f]{64}$/.test(inv.hash || '') || !(inv.expiresAt > now + 30 * 1000)) {
+      await failNow('bolt12 invoice amount or expiry not as asked', /^[0-9a-f]{64}$/.test(inv.hash || '') ? inv.hash : undefined); return;
+    }
+    let started = false;
+    await this.withLock(() => {
+      if (o.state !== 'paying' || o.payout.attempts.some((x) => x.status === 'in_flight')) return;
+      M.startAttempt(o, { hash: inv.hash, amount, fee_limit: feeLimit, bolt11: inv.bolt12, via: 'bolt12' }, now);
+      delete o.payout.capped;
+      this.save(); started = true;
+    });
+    if (!started) return;
+    this.ctx.auditLog({ action: 'blakfire-payout-start', order: o.id, amount, fee_limit: feeLimit, via: 'bolt12' });
+    let res = null;
+    try { res = await this.lnd.payOffer({ invoice: inv.bolt12, feeLimitMsat: feeLimit * 1000, timeoutSec: 60 }); } catch (e) {
+      this.ctx.log(`blakfire pay offer ${o.id}:`, String(e.message).slice(0, 160));
+    }
+    // Whatever PayOffer said, the router's record of the hash decides (it may still settle).
+    const t = res?.status === 'SUCCEEDED' ? { status: 'SUCCEEDED', feeSat: res.feeSat } : await this.lnd.trackPayment(inv.hash).catch(() => ({ status: 'IN_FLIGHT' }));
+    if (!t || t.status === 'IN_FLIGHT') return; // tracked again next round (null: the node never started it)
+    await this.withLock(() => {
+      const r = M.finishAttempt(o, inv.hash, { status: t.status === 'SUCCEEDED' ? 'succeeded' : 'failed', fee: t.feeSat, reason: t.reason }, this.now());
+      if (r?.kind === 'retry') o.next_try_at = this.now() + 2 * 60 * 1000 * (o.payout.failures_since_dest || 1);
+      if (r && r.kind !== 'retry') alerts.push([o, r.kind]);
+      this.save();
+    });
+    this.ctx.auditLog({ action: 'blakfire-payout-end', order: o.id, status: t.status, fee: t.feeSat, via: 'bolt12' });
   }
 
   // ---------- HTTP ----------
@@ -623,8 +735,11 @@ class Blakfire {
 
     // ----- ads -----
     if (p0 === 'ads') {
+      // The escrow node sells into itself: any payout field is dropped (and never checked).
+      if (body.ad && typeof body.ad === 'object' && !Array.isArray(body.ad) && (await this.escrowReady, this.isEscrow(pk))) delete body.ad.payout_address;
       if (!this.limits.adWrite.allow(pk)) throw new ApiError(429, 'rate_limited', 'Too many ad changes, wait a while.');
       if (m === 'POST' && !p1) {
+        await this.checkPayoutOffer(body.ad);
         const ad = await this.withLock(() => {
           const mine = Object.values(this.s.ads).filter((a) => a.seller === pk && a.state !== 'deleted');
           if (mine.length >= MAX_ADS_PER_SELLER) throw new ApiError(409, 'too_many', `You already have ${MAX_ADS_PER_SELLER} ads.`);
@@ -641,6 +756,7 @@ class Blakfire {
       if (ad.seller !== pk) throw new ApiError(403, 'not_seller', 'Only the seller can change this ad.');
       const act = m === 'DELETE' && !p2 ? 'delete' : (m === 'PUT' || m === 'POST') && !p2 ? 'update' : m === 'POST' && ['pause', 'resume'].includes(p2) && !parts[3] ? p2 : null;
       if (!act) throw new ApiError(404, 'not_found', 'Not found.');
+      if (act === 'update') await this.checkPayoutOffer(body.ad);
       await this.withLock(() => {
         try {
           if (act === 'update') M.updateAd(ad, body.ad, now);
@@ -842,6 +958,13 @@ class Blakfire {
       const inv = require('./lnd').FakeLnd.makeInvoice({ dest: PK_RE.test(pk) ? pk : '02' + 'ab'.repeat(32), amount: Number(body.amount) || 1, expirySec: Number(body.expiry) || 3600, now: this.now() });
       return send(res, 200, { ok: true, bolt11: inv.bolt11 });
     }
+    if (route === '/sim/offer') {
+      // A BOLT12 offer of a (fake) node, for an ad's payout. fail: its invoices never get paid;
+      // silent: it never answers invoice requests; chain 'other': for another network.
+      const pk = String(body.pubkey || '');
+      const dest = body.fail ? `02ff${'00'.repeat(31)}` : body.silent ? `02ee${'00'.repeat(31)}` : (PK_RE.test(pk) ? pk : '02' + 'ab'.repeat(32));
+      return send(res, 200, { ok: true, offer: require('./lnd').FakeLnd.makeOffer({ dest, amountMsat: Number(body.amount_msat) || 0, chain: body.chain === 'other' ? 'other' : 'this' }) });
+    }
     if (route === '/sim/notifications') {
       let lines = [];
       try { lines = fs.readFileSync(this.notifyFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { lines = []; }
@@ -893,7 +1016,7 @@ const ENDPOINTS = [
   ['GET', '/', 'this description'],
   ['GET', '/ads?size=<sats>', 'active ads with seller node stats; with size, only ads that cover it, plus a price quote'],
   ['GET', '/ads/{id}', 'one ad'],
-  ['POST', '/ads', 'auth; create {ad: {min_size, max_size, price_ppm, commit_days, deadline_hours, payout_address?, note?}}'],
+  ['POST', '/ads', 'auth; create {ad: {min_size, max_size, price_ppm, commit_days, deadline_hours, payout_address? (Lightning Address or BOLT12 offer), note?}}'],
   ['PUT', '/ads/{id}', 'auth, seller; replace the ad terms (only new orders use them)'],
   ['POST', '/ads/{id}/pause', 'auth, seller'],
   ['POST', '/ads/{id}/resume', 'auth, seller'],

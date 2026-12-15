@@ -9,6 +9,12 @@
 //   estimateFee(dest, amountSat)   -> sats (routing fee estimate) | null
 //   payInvoice({bolt11, feeLimitSat, timeoutSec}) -> {status: SUCCEEDED|FAILED|IN_FLIGHT, feeSat, reason}
 //   trackPayment(hash)             -> {status: SUCCEEDED|FAILED|IN_FLIGHT, feeSat, reason} | null (never sent)
+//   BOLT12 (offersrpc of Lightning Fork):
+//   decodeBolt12(str)              -> {type, forThisChain, valid, error, ours, amountMsat, absoluteExpiry (s)}
+//   fetchInvoice({offer, amountMsat, payerNote, timeoutSec}) -> {bolt12 (lni1…), hash, amountMsat, expiresAt (ms)}
+//   payOffer({invoice, feeLimitMsat, timeoutSec}) -> {status: 'SUCCEEDED', hash, feeSat}; throws when the
+//                                    payment did not succeed (the caller then tracks the hash: it may
+//                                    still be in flight, and only FAILED allows another attempt)
 //
 // RealLnd talks to LND's REST API with a macaroon limited to exactly these calls (see the
 // README: `lncli bakemacaroon uri:...`). FakeLnd keeps invoices and payments in a JSON
@@ -147,6 +153,29 @@ class RealLnd {
     return last ? RealLnd.payResult(last) : { status: 'IN_FLIGHT', feeSat: 0, reason: null };
   }
 
+  async decodeBolt12(str) {
+    const r = await this.call('POST', '/v2/offers/decode', { bolt12: str });
+    const b = r.body; const of = b.offer || {};
+    return {
+      type: b.type || '', forThisChain: b.for_this_chain === true, valid: b.valid === true, error: b.validation_error || null, ours: b.ours === true,
+      amountMsat: Number(of.amount_msat) || 0, absoluteExpiry: Number(of.absolute_expiry) || 0,
+    };
+  }
+
+  async fetchInvoice({ offer, amountMsat, payerNote, timeoutSec = 30 }) {
+    const r = await this.call('POST', '/v2/offers/fetchinvoice', { offer, amount_msat: String(amountMsat), payer_note: String(payerNote || '').slice(0, 100), timeout_seconds: timeoutSec }, { timeoutMs: (timeoutSec + 15) * 1000 });
+    const b = r.body; const inv = b.invoice || {};
+    if (typeof b.bolt12 !== 'string' || !b.bolt12.startsWith('lni1')) throw new LndError('LND: no BOLT12 invoice');
+    const created = (Number(inv.created_at) || 0) * 1000;
+    return { bolt12: b.bolt12, hash: hexOf(inv.payment_hash), amountMsat: Number(inv.amount_msat) || 0, expiresAt: created + (Number(inv.relative_expiry) || 7200) * 1000 };
+  }
+
+  async payOffer({ invoice, feeLimitMsat, timeoutSec = 60 }) {
+    // fee_limit_msat 0 would mean "the wallet's default limit", never "no fee": send at least 1.
+    const r = await this.call('POST', '/v2/offers/pay', { invoice, fee_limit_msat: String(Math.max(1, feeLimitMsat)), timeout_seconds: timeoutSec, max_parts: 4 }, { timeoutMs: (timeoutSec + 30) * 1000 });
+    return { status: 'SUCCEEDED', hash: hexOf(r.body.payment_hash), feeSat: Math.ceil((Number(r.body.fee_msat) || 0) / 1000) };
+  }
+
   async trackPayment(hash) {
     const final = (p) => p.status === 'SUCCEEDED' || p.status === 'FAILED';
     try {
@@ -167,6 +196,19 @@ class RealLnd {
 // invoice whose destination starts with 02ff always fails (to test payout failures); the fee is
 // 1 sat + 0.1 % of the amount, rounded up.
 const FAKE_PREFIX = 'lnfake1';
+// Fake BOLT12 strings: "lno1"/"lni1" + JSON spelled in bech32 characters (5 bits per character).
+const B32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+function toB32(buf) {
+  let bits = 0; let val = 0; let out = '';
+  for (const byte of buf) { val = (val << 8) | byte; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function fromB32(str) {
+  let bits = 0; let val = 0; const out = [];
+  for (const c of str) { const i = B32.indexOf(c); if (i < 0) throw new LndError('LND 400: invalid bech32'); val = ((val << 5) | i) & 0xffff; bits += 5; if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; } }
+  return Buffer.from(out);
+}
 class FakeLnd {
   constructor({ file, now = () => Date.now(), tip = () => null }) {
     Object.assign(this, { file, now, tip, mode: 'fake' });
@@ -189,6 +231,14 @@ class FakeLnd {
     return { bolt11: FakeLnd.encode({ dest, amt: amount, hash: sha256hex(preimage), ts: Math.floor(now / 1000), exp: expirySec }), preimage };
   }
   static fee(amount) { return 1 + Math.ceil(amount / 1000); }
+  // An offer of some other node (staging: the seller's payout offer). chain 'other' = another chain.
+  static makeOffer({ dest, amountMsat = 0, chain = 'this', expiresAt = 0 }) {
+    return 'lno1' + toB32(Buffer.from(JSON.stringify({ dest, amt: amountMsat, chain, exp: expiresAt })));
+  }
+  static decode12(str, hrp) {
+    if (typeof str !== 'string' || !str.startsWith(hrp + '1') || str.length > 2100) throw new LndError(`LND 400: not a ${hrp === 'lno' ? 'offer' : 'invoice'}`);
+    try { return JSON.parse(fromB32(str.slice(4)).toString('utf8')); } catch (e) { throw new LndError('LND 400: invalid bolt12'); }
+  }
 
   async addHoldInvoice({ hash, valueSat, memo, expirySec, cltv }) {
     if (this.s.invoices[hash]) throw new LndError('LND 400: invoice with payment hash already exists');
@@ -245,6 +295,33 @@ class FakeLnd {
     this.save();
     return p;
   }
+  async decodeBolt12(str) {
+    const o = FakeLnd.decode12(str, 'lno');
+    const expired = o.exp && o.exp * 1000 < this.now();
+    return { type: 'offer', forThisChain: o.chain === 'this', valid: o.chain === 'this' && !expired, error: expired ? 'offer expired' : o.chain !== 'this' ? 'not for this chain' : null, ours: o.dest === '03' + 'fa'.repeat(32), amountMsat: o.amt || 0, absoluteExpiry: o.exp || 0 };
+  }
+  async fetchInvoice({ offer, amountMsat }) {
+    const o = FakeLnd.decode12(offer, 'lno');
+    if (o.chain !== 'this') throw new LndError('LND 400: offer is not for this chain');
+    if (o.amt && amountMsat < o.amt) throw new LndError('LND 400: amount below the offer');
+    if (String(o.dest).startsWith('02ee')) throw new LndError('LND 503: no invoice from the issuer (timeout)');
+    const preimage = crypto.randomBytes(32).toString('hex'); const hash = sha256hex(preimage);
+    const ts = Math.floor(this.now() / 1000);
+    return { bolt12: 'lni1' + toB32(Buffer.from(JSON.stringify({ dest: o.dest, amt: amountMsat, hash, ts, exp: 7200 }))), hash, amountMsat, expiresAt: (ts + 7200) * 1000 };
+  }
+  async payOffer({ invoice, feeLimitMsat }) {
+    const d = FakeLnd.decode12(invoice, 'lni');
+    const prev = this.s.payments[d.hash];
+    if (prev?.status === 'SUCCEEDED') return { status: 'SUCCEEDED', hash: d.hash, feeSat: prev.feeSat };
+    const sat = Math.floor(d.amt / 1000);
+    const fee = FakeLnd.fee(sat);
+    const ok = !String(d.dest).startsWith('02ff') && fee * 1000 <= feeLimitMsat;
+    this.s.payments[d.hash] = ok ? { status: 'SUCCEEDED', feeSat: fee, reason: null, amount: sat, dest: d.dest, at: this.now() } : { status: 'FAILED', feeSat: 0, reason: 'FAILURE_REASON_NO_ROUTE', amount: sat, dest: d.dest, at: this.now() };
+    this.save();
+    if (!ok) throw new LndError(`LND 409: payment failed: no route; payment hash ${d.hash}`);
+    return { status: 'SUCCEEDED', hash: d.hash, feeSat: fee };
+  }
+
   async trackPayment(hash) {
     const p = this.s.payments[hash];
     return p ? { status: p.status, feeSat: p.feeSat, reason: p.reason } : null;

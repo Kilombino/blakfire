@@ -1,6 +1,6 @@
 'use strict';
 // Operator notices: always logged; to Telegram only in "telegram" mode, token read from an env file
-// by variable name and never logged. Run: npm test
+// by variable name and never logged. Run: node --test test/unit/
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

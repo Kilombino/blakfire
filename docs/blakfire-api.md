@@ -83,7 +83,7 @@ token is then sent as `Authorization: Bearer <token>`. A text can be used once, 
 | `deadline_hours` | Hours the seller has to open the channel once the order is paid. Must leave the hold invoice well inside its CLTV (section 5). |
 | `state` | `active` or `paused`. `paused_by` is `seller` or `auto` (the marketplace paused it because the seller's node looked offline; it resumes when the node answers again). |
 | `node` | Facts about the seller's node from the public graph and the marketplace's probes; `score` is a 0–100 reputation, `null` when unknown. |
-| `payout_address` | Lightning Address for the seller's payouts. Only shown to the seller. Optional: without it the seller gives an invoice per order. |
+| `payout_address` | Where the seller's payment goes once the channel is confirmed: a Lightning Address (`name@domain`) or a BOLT12 offer (`lno1…`). Only shown to the seller. Optional: without it the seller gives an invoice per order. |
 
 **Price**: `price = max(1, ceil(size × price_ppm / 1 000 000))`.
 **Routing fee cap of the payout**: `fee_cap = min(price, max(10, ceil(price / 100)))`.
@@ -224,8 +224,20 @@ node never sends more than `price` in total (payout plus fee).
 - **Lightning Address**: the marketplace requests an invoice for `price − fee_limit`, where
   `fee_limit` is its fee estimate for that destination (first attempt) or `fee_cap` (retries).
   Any part of `fee_limit` not spent by the route (`unused`) is reported on the order.
+- **BOLT12 offer** (`lno1…`): checked when the ad is saved: it must decode as a valid offer for the
+  marketplace's network, not expired, not the escrow node's own, and either without an amount or
+  with one no larger than the ad's smallest payout. For each attempt the marketplace requests an
+  invoice (`lni1…`) of exactly `price − fee_limit` from the offer, **stores that invoice and its
+  payment hash before paying it**, then pays that invoice (never the offer again, which would
+  produce a second invoice). The first attempt uses a small fee budget, retries `fee_cap`. Any
+  failure or restart is resolved by looking up the payment hash before another attempt starts.
 - **BOLT11 from the seller**: amount within `payout_invoice_range` = `[price − fee_cap, price]`;
   the difference to `price` is the fee limit.
+
+**The escrow node as seller.** When the seller's node is the escrow node itself (`escrow_node` in
+`GET /`), settling the hold invoice already puts the sats in the seller's node: there is no payout
+(`payout: {internal: true, amount: price, fee: 0, unused: 0}`, `payout_dest: {type: "internal"}`),
+and such ads take no `payout_address`.
 
 Every attempt is recorded before it is sent, and an attempt that may still be in flight is
 resolved before another one starts, so a seller is never paid twice.
@@ -252,6 +264,8 @@ resolved before another one starts, so a seller is never paid twice.
   idempotent.
 - Use a node credential limited to: add/lookup/settle/cancel hold invoices, decode invoices,
   estimate route fees, send and track payments.
+- Give the payment calls zero as a fee limit only if the node reads it as "no fee"; some read it
+  as "default limit" (LND's offers API does), so send at least 1 msat there.
 - Resolve Lightning Addresses over https only, and refuse names that resolve to private or
   loopback addresses.
 - Cap the money at risk: a maximum price per order and a daily payout limit; bound the number

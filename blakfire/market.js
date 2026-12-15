@@ -104,6 +104,25 @@ function cleanLnAddress(v, field = 'payout_address') {
   return s;
 }
 
+// Payout destination of an ad: a Lightning Address, or a BOLT12 offer (lno1…, bech32 characters,
+// no checksum). Whether the offer is for our chain and still valid is checked by the caller with
+// the node (decode), since that needs the node.
+const OFFER_RE = /^lno1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,1990}$/;
+function cleanPayout(v, field = 'payout_address') {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'string') throw new MarketError('bad_ad', `${field}: must be text`, { field });
+  const s = v.trim().replace(/^lightning:/i, '');
+  if (/^lno1/i.test(s)) {
+    const o = s.toLowerCase();
+    if (s !== o && s !== s.toUpperCase()) throw new MarketError('bad_ad', `${field}: mixed-case offer`, { field });
+    if (!OFFER_RE.test(o)) throw new MarketError('bad_ad', `${field}: not a BOLT12 offer (lno1…)`, { field });
+    return o;
+  }
+  if (/^ln[a-z]*1/i.test(s) && !s.includes('@')) throw new MarketError('bad_ad', `${field}: give a Lightning Address or a BOLT12 offer (lno1…), not an invoice`, { field });
+  return cleanLnAddress(s, field);
+}
+const payoutDest = (v) => (!v ? null : v.startsWith('lno1') ? { type: 'bolt12', offer: v } : { type: 'lnaddress', address: v });
+
 function validateAd(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new MarketError('bad_ad', 'ad: missing', { field: 'ad' });
   const allowed = ['min_size', 'max_size', 'price_ppm', 'commit_days', 'deadline_hours', 'payout_address', 'note'];
@@ -117,7 +136,7 @@ function validateAd(input) {
     price_ppm: int('price_ppm', input.price_ppm, 0, LIMITS.maxPricePpm),
     commit_days: int('commit_days', input.commit_days, LIMITS.minCommitDays, LIMITS.maxCommitDays, DEFAULTS.commit_days),
     deadline_hours: int('deadline_hours', input.deadline_hours, LIMITS.minDeadlineHours, LIMITS.maxDeadlineHours, DEFAULTS.deadline_hours),
-    payout_address: cleanLnAddress(input.payout_address),
+    payout_address: cleanPayout(input.payout_address),
     note: cleanNote(input.note),
   };
 }
@@ -200,7 +219,7 @@ function createOrder({ id, ad, buyer, size, now, inv, payWindowMs = PAY_WINDOW_M
     inv: { hash: inv.hash, preimage: inv.preimage, bolt11: inv.bolt11, cltv: inv.cltv, state: 'OPEN' },
     paid_at: null, paid_height: null, htlc_expiry: null, open_deadline: null,
     funding: null,
-    payout: { dest: ad.payout_address ? { type: 'lnaddress', address: ad.payout_address } : null, attempts: [], done: null },
+    payout: { dest: payoutDest(ad.payout_address), attempts: [], done: null },
     assignments: [{ from: ad.seller, to: buyer, status: 'pending' }],
     events: [],
   };
@@ -296,11 +315,20 @@ function channelSeen(o, ch, now) {
 }
 
 // LND says the invoice is settled (we have the buyer's payment). Payout next.
-function markSettled(o, now) {
+// internal: the seller IS the escrow node, so settling already put the sats in the seller's node:
+// nothing to pay out (no routing fee, no leftover).
+function markSettled(o, now, { internal = false } = {}) {
   must(o, ['channel_seen']);
   o.inv.state = 'SETTLED';
-  o.state = o.payout.dest ? 'paying' : 'awaiting_invoice';
   event(o, now, 'settled');
+  if (internal) {
+    o.payout.dest = { type: 'internal' };
+    o.payout.done = { internal: true, amount: o.price, fee: 0, unused: 0, at: now };
+    o.state = 'paid_out'; o.closed_at = now;
+    event(o, now, 'paid_out', { amount: o.price, fee: 0, internal: true });
+    return;
+  }
+  o.state = o.payout.dest ? 'paying' : 'awaiting_invoice';
 }
 
 // LND says the invoice is cancelled: the buyer has the payment back.
@@ -409,7 +437,7 @@ function asRing(o) {
 
 module.exports = {
   LIMITS, DEFAULTS, PAY_WINDOW_MS, GRACE_MS, LATE_WINDOW_MS, INVOICE_CLTV, CLTV_SAFETY_BLOCKS, MAX_PAYOUT_FAILURES, HOUR, DAY,
-  MarketError, priceFor, feeCap, invoiceRange, validateAd, cleanLnAddress, quote, isActive, ACTIVE,
+  MarketError, priceFor, feeCap, invoiceRange, validateAd, cleanLnAddress, cleanPayout, payoutDest, quote, isActive, ACTIVE,
   createAd, updateAd, pauseAd, resumeAd, deleteAd,
   createOrder, markPaid, markUnpaid, buyerCancel, decline, safetyCancel, declareFunding, checkDeadline,
   channelSeen, lateChannel, markSettled, markRefunded, setPayoutInvoice, startAttempt, finishAttempt, asRing,
